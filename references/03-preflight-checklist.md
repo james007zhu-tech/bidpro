@@ -1,10 +1,10 @@
-# 03 — Preflight Checklist: 12-Gate Zero-Defect QA
+# 03 — Preflight Checklist: 14-Gate Zero-Defect QA
 
 Run `scripts/preflight_check.py --manifest <manifest>` at T-12h, after every merge, and at the T-4h lock. Exit code 1 = hard failure. Gates 11 and 12 (and the pipeline sign-offs) are verified from recorded attestations in the manifest.
 
 Status legend: **FAIL** blocks submission · **WARN** must be reviewed · **MANUAL** needs attestation · **PASS**.
 
-## Pipeline gates (reported with the 12)
+## Pipeline gates (reported with the 14)
 
 ### M0 — Day-0 alignment
 - **Pass:** `alignment.kickoff_brief_completed` and `alignment.owner_alignment_signed` are true.
@@ -19,7 +19,7 @@ Status legend: **FAIL** blocks submission · **WARN** must be reviewed · **MANU
 - **Pass:** margin floors, payment/tax terms, compliance templates locked at T-48h; every price line anchored to live inventory/ERP cost and OEM specs; no volunteered non-mandatory free promises.
 - **Remediation:** Finance re-validates; replace estimates with sourced costs; move freebies to clarification chips.
 
-## The 12 gates
+## The 14 gates
 
 ### Gate 1 — Forbidden internal jargon, nicknames, deprecated URLs, phone numbers (text + images)
 - **Checks:** bid text, PDF text, USB file/folder names, image filenames, image metadata (EXIF/XMP/PNG text/comments), SVG text, and OCR text of embedded images against the **shared forbidden-term list** (`forbidden.shared_terms_file`) plus manifest lists (`terms`, `nicknames`, `deprecated_urls`, `phones`).
@@ -59,9 +59,9 @@ Status legend: **FAIL** blocks submission · **WARN** must be reviewed · **MANU
 - **Fail:** missing standalone document, unpinned signature, stamped Original tender page, blank historical policy, parity mismatch.
 - **Remediation:** split pages, pin signature blocks, fix stamp plan.
 
-### Gate 8 — Attachment orientation & scale
-- **Checks:** A4 documents rendered full-page; physical IDs rendered 1:1 (rendered width within tolerance of physical width); orientation declared.
-- **Fail:** stretched ID, A4 document rendered as thumbnail, missing scale declaration.
+### Gate 8 — Attachment true-scale, orientation & portrait/landscape match
+- **Checks:** A4 documents rendered full-page; physical IDs rendered 1:1 (rendered width within tolerance of physical width); orientation declared. Since v1.3 also the aspect ratio of each attachment asset (real image/SVG dimensions or `data-width`/`data-height`/`width`/`height`): a landscape original (`width / height > 1.15`) must sit on a landscape page (`class="landscape-page"` or `data-orientation="landscape"`) or be rotated 90° (`data-rotated="90"`). Physical IDs/booklets and operational photos are exempt.
+- **Fail:** stretched ID, A4 document rendered as thumbnail, missing scale declaration, landscape original squeezed into a portrait page.
 - **Remediation:** re-export at the correct scale.
 
 ### Gate 9 — Cloud/local sync hygiene
@@ -69,10 +69,14 @@ Status legend: **FAIL** blocks submission · **WARN** must be reviewed · **MANU
 - **Fail:** any such file.
 - **Remediation:** archive superseded versions outside the target folder first, then sync.
 
-### Gate 10 — Print vs Electronic margins
-- **Checks:** print track left margin 24–28 mm and larger than the right margin; electronic track symmetric margins.
-- **Fail:** wrong margin for the declared track.
-- **Remediation:** rebuild with `build_dual_track.py --mode <track>`.
+### Gate 10 — Output mode & binding method margins/gutters
+- **Checks:** `output.mode` (`office-simplex`, `office-duplex`, `print-shop`, `electronic`; legacy `output.track: print` → `office-simplex`) and `print.binding_method` (`glue` 22–25 mm, `slide-bar` 24–28 mm, `punched` 26–30 mm; default `slide-bar` for office modes).
+  - `office-simplex`: left gutter within the binding range and larger than the right margin; slide-bar expects the cover left spine band.
+  - `office-duplex`: `@page :right` and `@page :left` exist, are mirrored, odd pages gutter left, even pages gutter right, gutter within range.
+  - `print-shop`: `bleed: 3mm` and `marks: crop …` present.
+  - `electronic`: symmetric margins.
+- **Fail:** gutter outside the binding range, missing or unmirrored duplex rules, missing bleed/crop marks, asymmetric electronic margins, `loose-leaf` without `print.allow_loose_leaf: true`, unknown mode or binding.
+- **Remediation:** rebuild with `build_tracks.py --mode <mode> --binding <method>`.
 
 ### Gate 11 — Visual contact-sheet eye-check
 - **Checks:** `attestations.visual_contact_sheet.checked` true, with reviewer and page list covering every modified page.
@@ -81,6 +85,19 @@ Status legend: **FAIL** blocks submission · **WARN** must be reviewed · **MANU
 ### Gate 12 — Physical Page-1 test print sign-off
 - **Checks:** `attestations.physical_page1_test_print.signed_off` true, with printer, date, and cover-edge result.
 - **Manual:** print cover + 3 sample pages at T-12h on the actual printer; confirm margins, cover edges, color, and legibility.
+
+### Gate 13 — Document freshness, expiration & deprecated values
+- **Checks:** `assets_validity` entries (`asset_id`, `name`, `issued_date`, `valid_until`, `max_age_days`) and `pricing.baseline_date` / `pricing.max_age_days`, compared with `dates.tender_date`; `deprecated_values` scanned in HTML, PDF and envelope text.
+- **Fail:** `valid_until` earlier than the tender date (expired passport, visa, work permit, license, authorization, quote validity); issued more than `max_age_days` before the tender date (stale registration extract, outdated certificate, stale price list); any deprecated value (old phone, old portal URL, former title, previous client name or tender ID) found.
+- **Warn:** `valid_until` within 30 days after the tender date (may lapse during evaluation); no `assets_validity` declared. Warnings fail under `--strict`.
+- **Exception:** historical corporate policies listed in `dates.historical_policy_allowlist` keep their historical effective date and are not treated as stale.
+- **Remediation:** obtain fresh certificates, refresh the price baseline, replace outdated contact details and names.
+
+### Gate 14 — Typography, color discipline & signature bottom-pinning
+- **Checks:** every `.standalone-doc` is a flex column with `.signature-block { margin-top: auto; }` and `data-pinned="bottom"`, and nothing except the page footer follows the signature block; wet-ink slots contain no hint text ("(Sign here)", "Wet-ink signature", "亲笔签名", "签字处"); one sans-serif font stack per script with no serif/comic/mixed families; body weight 300–400 (no bold body or large all-bold blocks); body size 9.5–10.5 pt and line-height 1.45–1.6; no `filter: grayscale` on signature/seal assets; `visual.volume_colors` distinct per volume and `visual.volume_color_surfaces` identical across Cover, Running Header, Outer Envelope and Sealing Strip; photos marked `data-photo="real"` (no stock photos, nameplates anonymized).
+- **Fail:** trailing text/spacer after a signature, floating signature, hint text in a slot, mixed or non-sans fonts, bold body text, body size/line-height out of range, grayscaled signature/seal, volumes sharing a color or unsynced surfaces, stock photo or un-anonymized nameplate.
+- **Warn:** volume colors declared without surface sync data; photo without a `data-photo` declaration.
+- **Remediation:** fix the stylesheet/markup, restore color signature assets, sync the volume color on all four surfaces.
 
 ## Sign-off matrix
 

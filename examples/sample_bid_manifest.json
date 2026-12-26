@@ -29,7 +29,7 @@
     "assets_dir": null
   },
   "output": {
-    "track": "print",
+    "mode": "office-simplex",
     "tracks": {}
   },
   "forbidden": {
@@ -115,7 +115,63 @@
   },
   "print": {
     "printer": "Office A4 laser (no borderless)",
-    "cover_edge_confirmed": true
+    "cover_edge_confirmed": true,
+    "binding_method": "slide-bar",
+    "allow_loose_leaf": false
+  },
+  "assets_validity": [
+    {
+      "asset_id": "business-registration",
+      "name": "Business Registration Extract",
+      "issued_date": "2026-10-15",
+      "max_age_days": 180
+    },
+    {
+      "asset_id": "representative-id",
+      "name": "Authorized Representative Identification",
+      "issued_date": "2021-05-10",
+      "valid_until": "2031-05-09"
+    },
+    {
+      "asset_id": "distributor-authorization",
+      "name": "Distributor Authorization Letter",
+      "issued_date": "2026-06-01",
+      "valid_until": "2027-05-31"
+    },
+    {
+      "asset_id": "quality-policy",
+      "name": "Quality Policy",
+      "issued_date": "2026-01-01",
+      "max_age_days": 3650
+    }
+  ],
+  "pricing": {
+    "baseline_date": "2026-12-17",
+    "max_age_days": 90
+  },
+  "deprecated_values": [
+    "old-portal.example.invalid",
+    "000-000-0000",
+    "Previous Client Ltd",
+    "OLD-2025-007"
+  ],
+  "visual": {
+    "font_stack": "Liberation Sans, Arial, sans-serif",
+    "body_weight": 400,
+    "volume_colors": {
+      "technical": "#1B365D",
+      "commercial": "#1F6FEB"
+    },
+    "volume_color_surfaces": {
+      "technical": {
+        "cover": "#1B365D",
+        "running_header": "#1B365D",
+        "outer_envelope": "#1B365D",
+        "sealing_strip": "#1B365D"
+      }
+    },
+    "signature_ink": "#0047FF",
+    "real_photos_only": true
   },
   "finance_lock": {
     "locked_at": "2026-12-20T17:00:00+07:00",

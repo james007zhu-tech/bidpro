@@ -1,4 +1,4 @@
-# Sample bid manifest — fully anonymized (fictional companies).
+# Sample bid manifest (v1.3) — fully anonymized (fictional companies).
 # Paths are relative to this file. Run:
 #   python3 ../scripts/preflight_check.py --manifest sample_bid_manifest.yaml --report-dir /tmp/preflight
 
@@ -30,8 +30,8 @@ inputs:
   assets_dir: null
 
 output:
-  track: "print"          # track of inputs.html when output.tracks is empty
-  tracks: {}              # e.g. {print: out/bid_print.html, electronic: out/bid_electronic.html}
+  mode: "office-simplex"  # office-simplex | office-duplex | print-shop | electronic (legacy output.track: print -> office-simplex)
+  tracks: {}              # e.g. {office-simplex: out/bid_office-simplex.html, electronic: out/bid_electronic.html}
 
 # Gate 1: shared forbidden-term config (also consumed by text templates and chart scripts)
 forbidden:
@@ -106,6 +106,54 @@ margins:
 print:
   printer: "Office A4 laser (no borderless)"
   cover_edge_confirmed: true
+  binding_method: "slide-bar"   # glue 22-25 mm | slide-bar 24-28 mm | punched 26-30 mm (loose-leaf forbidden unless allow_loose_leaf: true)
+  allow_loose_leaf: false
+
+# Gate 13: document freshness, expiration and deprecated values (checked against dates.tender_date)
+assets_validity:
+  - asset_id: "business-registration"
+    name: "Business Registration Extract"
+    issued_date: "2026-10-15"
+    max_age_days: 180            # company registration extracts must be issued within 6 months
+  - asset_id: "representative-id"
+    name: "Authorized Representative Identification"
+    issued_date: "2021-05-10"
+    valid_until: "2031-05-09"
+  - asset_id: "distributor-authorization"
+    name: "Distributor Authorization Letter"
+    issued_date: "2026-06-01"
+    valid_until: "2027-05-31"
+  - asset_id: "quality-policy"
+    name: "Quality Policy"       # historical corporate policy: allowlisted in dates.historical_policy_allowlist
+    issued_date: "2026-01-01"
+    max_age_days: 3650
+
+# Gate 13: price-list / cost-sheet baseline (stale pricing is a hard failure)
+pricing:
+  baseline_date: "2026-12-17"
+  max_age_days: 90
+
+deprecated_values:
+  - "old-portal.example.invalid"
+  - "000-000-0000"
+  - "Previous Client Ltd"
+  - "OLD-2025-007"
+
+# Gate 14: typography & color discipline
+visual:
+  font_stack: "Liberation Sans, Arial, sans-serif"
+  body_weight: 400
+  volume_colors:
+    technical: "#1B365D"
+    commercial: "#1F6FEB"
+  volume_color_surfaces:        # each volume's primary color synced across all four surfaces
+    technical:
+      cover: "#1B365D"
+      running_header: "#1B365D"
+      outer_envelope: "#1B365D"
+      sealing_strip: "#1B365D"
+  signature_ink: "#0047FF"      # blue signature/seal ink; never auto-grayscale signature/seal assets
+  real_photos_only: true
 
 finance_lock:
   locked_at: "2026-12-20T17:00:00+07:00"

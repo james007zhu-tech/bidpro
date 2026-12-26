@@ -3,7 +3,7 @@
 
 Automated zero-defect QA for B2B tender packages. Reads a bid manifest (YAML or
 JSON) and checks the bid HTML/PDF, USB delivery folder and envelope text against
-the 12 preflight gates plus pipeline gates (Day-0 alignment, domain sign-offs,
+the 14 preflight gates plus pipeline gates (Day-0 alignment, domain sign-offs,
 finance lock & cost anchoring).
 
 Stdlib only. Optional external tools, used when installed:
@@ -30,7 +30,7 @@ import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 PASS, FAIL, WARN, MANUAL, SKIP = "PASS", "FAIL", "WARN", "MANUAL", "SKIP"
 
@@ -45,11 +45,13 @@ GATES = [
     ("G5", "Tax & regulatory terminology lint"),
     ("G6", "Cover / envelope / USB 3-way match & internal_* ban"),
     ("G7", "Standalone pages, signature pinning & stamp parity"),
-    ("G8", "Attachment orientation & scale"),
+    ("G8", "Attachment true-scale, orientation & portrait/landscape match"),
     ("G9", "Cloud/local sync hygiene"),
-    ("G10", "Print-vs-electronic margins"),
+    ("G10", "Output mode & binding method margins/gutters"),
     ("G11", "Visual contact-sheet eye-check"),
     ("G12", "Physical Page-1 test print sign-off"),
+    ("G13", "Document freshness, expiration & deprecated values"),
+    ("G14", "Typography, color discipline & signature bottom-pinning"),
 ]
 
 
@@ -1298,6 +1300,196 @@ def gate8(ctx: Ctx, rep: Report):
         else:
             rep.add("G8", WARN, f"Unknown attachment kind '{kind}' on '{name}'.")
     rep.note("G8", f"{count} attachment(s) checked.")
+    gate8_orientation(ctx, rep)
+
+
+# ---- Gate 8 (v1.3): landscape originals must not be squeezed into portrait pages ----
+LANDSCAPE_RATIO = 1.15
+
+
+def _num(v):
+    if v is None:
+        return None
+    m = re.match(r"^\s*([\d.]+)\s*(px|mm|cm|in|pt|%)?\s*$", str(v))
+    if not m or m.group(2) == "%":
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def _raster_size(path: Path):
+    """Return (width, height) in pixels for PNG/GIF/JPEG/BMP/WebP, or None."""
+    try:
+        d = path.read_bytes()
+    except OSError:
+        return None
+    try:
+        if d.startswith(b"\x89PNG") and len(d) >= 24:
+            return struct.unpack(">II", d[16:24])
+        if d[:6] in (b"GIF87a", b"GIF89a"):
+            return struct.unpack("<HH", d[6:10])
+        if d.startswith(b"BM") and len(d) >= 26:
+            w, h = struct.unpack("<ii", d[18:26])
+            return abs(w), abs(h)
+        if d[:4] == b"RIFF" and d[8:12] == b"WEBP":
+            cc = d[12:16]
+            if cc == b"VP8X":
+                w = int.from_bytes(d[24:27], "little") + 1
+                h = int.from_bytes(d[27:30], "little") + 1
+                return w, h
+            if cc == b"VP8 ":
+                w, h = struct.unpack("<HH", d[26:30])
+                return w & 0x3FFF, h & 0x3FFF
+            if cc == b"VP8L":
+                b = int.from_bytes(d[21:25], "little")
+                return (b & 0x3FFF) + 1, ((b >> 14) & 0x3FFF) + 1
+        if d.startswith(b"\xff\xd8"):
+            pos = 2
+            while pos + 9 < len(d):
+                if d[pos] != 0xFF:
+                    pos += 1
+                    continue
+                marker = d[pos + 1]
+                if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7 or marker == 0xFF:
+                    pos += 2 if marker != 0xFF else 1
+                    continue
+                ln = struct.unpack(">H", d[pos + 2:pos + 4])[0]
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    h, w = struct.unpack(">HH", d[pos + 5:pos + 9])
+                    return w, h
+                pos += 2 + ln
+    except Exception:
+        return None
+    return None
+
+
+def _svg_size(svg: Node):
+    vb = svg.attrs.get("viewbox")
+    if vb:
+        parts = re.split(r"[\s,]+", vb.strip())
+        if len(parts) == 4:
+            w, h = _num(parts[2]), _num(parts[3])
+            if w and h:
+                return w, h
+    w, h = _num(svg.attrs.get("width")), _num(svg.attrs.get("height"))
+    if w and h:
+        return w, h
+    return None
+
+
+def _media_size(media: Node, base: Path):
+    """Actual dimensions of an <img>/<svg>/<object> attachment asset."""
+    w = _num(media.attrs.get("data-width"))
+    h = _num(media.attrs.get("data-height"))
+    if w and h:
+        return w, h, "data-width/data-height"
+    if media.tag == "svg":
+        sz = _svg_size(media)
+        if sz:
+            return sz[0], sz[1], "svg"
+    src = media.attrs.get("src") or media.attrs.get("data") or ""
+    if src and not src.startswith("data:"):
+        fp = Path(src) if Path(src).is_absolute() else base / src
+        if fp.suffix.lower() == ".svg" and fp.exists():
+            try:
+                root, _ = parse_html(fp)
+                for n in root.iter():
+                    if n.tag == "svg":
+                        sz = _svg_size(n)
+                        if sz:
+                            return sz[0], sz[1], fp.name
+            except Exception:
+                pass
+        elif fp.exists():
+            sz = _raster_size(fp)
+            if sz:
+                return sz[0], sz[1], fp.name
+    w, h = _num(media.attrs.get("width")), _num(media.attrs.get("height"))
+    if w and h:
+        return w, h, "width/height attributes"
+    return None
+
+
+def _attachment_size(n: Node, base: Path):
+    w = _num(n.attrs.get("data-width"))
+    h = _num(n.attrs.get("data-height"))
+    if w and h:
+        return w, h, "data-width/data-height"
+    if n.tag in ("img", "svg", "object"):
+        sz = _media_size(n, base)
+        if sz:
+            return sz
+    for c in n.iter():
+        if c.tag in ("img", "svg", "object", "embed"):
+            sz = _media_size(c, base)
+            if sz:
+                return sz
+    w, h = _num(n.attrs.get("width")), _num(n.attrs.get("height"))
+    if w and h:
+        return w, h, "width/height attributes"
+    return None
+
+
+def _is_landscape_marker(n: Node) -> bool:
+    return ("landscape-page" in n.classes
+            or (n.attrs.get("data-orientation") or "").lower() == "landscape"
+            or (n.attrs.get("data-page-orientation") or "").lower() == "landscape")
+
+
+def _is_rotated(n: Node) -> bool:
+    for x in [n] + list(n.iter()):
+        if str(x.attrs.get("data-rotated", "")).strip().rstrip("deg") in ("90", "-90", "270"):
+            return True
+        st = x.attrs.get("style", "")
+        if re.search(r"rotate\(\s*-?(90|270)deg", st):
+            return True
+    return False
+
+
+def gate8_orientation(ctx: Ctx, rep: Report):
+    base = ctx.html_path.parent if ctx.html_path else ctx.base
+    checked = 0
+    unknown = 0
+    for n in ctx.root.iter():
+        kind = n.attrs.get("data-attachment-kind")
+        is_media = n.tag in ("img", "svg") and not kind
+        if not kind and not is_media:
+            continue
+        if kind in ("physical-id", "booklet"):
+            # Small physical IDs/booklets are placed 1:1 centred on a portrait page by design.
+            continue
+        if "photo" in n.classes or n.attrs.get("data-photo") is not None:
+            continue  # operational photos are not document attachments
+        if not kind:
+            # bare media: skip if it sits inside a declared attachment container or is a signature/seal asset
+            anc = list(n.ancestors())
+            if any(a.attrs.get("data-attachment-kind") for a in anc):
+                continue
+            cls = " ".join(" ".join(a.classes) for a in anc + [n]).lower()
+            if any(k in cls for k in ("signature", "seal", "logo", "icon", "photo")):
+                continue
+        name = n.attrs.get("data-attachment-name") or n.attrs.get("alt") or n.attrs.get("id") or kind or n.tag
+        sz = _attachment_size(n, base)
+        if not sz:
+            unknown += 1
+            continue
+        w, h, src = sz
+        if h <= 0:
+            continue
+        checked += 1
+        ratio = w / h
+        chain = [n] + list(n.ancestors())
+        landscape_ctx = any(_is_landscape_marker(x) for x in chain)
+        if ratio > LANDSCAPE_RATIO and not landscape_ctx and not _is_rotated(n):
+            rep.add("G8", FAIL,
+                    f"Landscape original '{name}' ({w:g}x{h:g}, ratio {ratio:.2f} > {LANDSCAPE_RATIO}) is placed on a portrait page "
+                    "without a landscape page (class='landscape-page' / data-orientation='landscape') or 90-degree rotation; "
+                    "it would be shrunk into an unreadable strip.", src)
+        elif ratio < 1 / LANDSCAPE_RATIO and landscape_ctx and (n.attrs.get("data-orientation") or "").lower() != "portrait":
+            rep.note("G8", f"Portrait original '{name}' (ratio {ratio:.2f}) sits on a landscape page; verify this is intended.")
+    rep.note("G8", f"Aspect ratio checked for {checked} attachment asset(s); {unknown} without readable dimensions.")
 
 
 CONFLICT_RE = re.compile(r"( \(\d+\))(\.[^.]+)?$|^copy of ", re.IGNORECASE)
@@ -1399,10 +1591,89 @@ def _pdf_margin_hint(ctx: Ctx):
     return out.decode("utf-8", "replace") if rc == 0 else None
 
 
+MODE_ALIASES = {
+    "print": "office-simplex", "simplex": "office-simplex", "office-simplex": "office-simplex",
+    "duplex": "office-duplex", "office-duplex": "office-duplex",
+    "print-shop": "print-shop", "printshop": "print-shop", "commercial-print": "print-shop",
+    "electronic": "electronic", "digital": "electronic",
+}
+BINDING_RANGES = {"glue": (22.0, 25.0), "slide-bar": (24.0, 28.0), "punched": (26.0, 30.0)}
+BINDING_ALIASES = {
+    "glue": "glue", "perfect": "glue", "perfect-binding": "glue", "thermal": "glue",
+    "slide-bar": "slide-bar", "slidebar": "slide-bar", "slide_bar": "slide-bar", "clamp": "slide-bar",
+    "punched": "punched", "punch": "punched", "comb": "punched", "wire-o": "punched", "ring": "punched",
+    "loose-leaf": "loose-leaf", "looseleaf": "loose-leaf", "loose_leaf": "loose-leaf", "loose": "loose-leaf",
+}
+
+
+def _margin_from_body(body: str):
+    m = re.search(r"(?<![-\w])margin\s*:\s*([^;]+)", body)
+    if not m:
+        vals = {}
+        for side in ("top", "right", "bottom", "left"):
+            mm = re.search(rf"margin-{side}\s*:\s*([^;]+)", body)
+            if mm:
+                vals[side] = _len_mm(mm.group(1))
+        return vals if len(vals) == 4 else None
+    parts = m.group(1).split()
+    vals = [_len_mm(p) for p in parts]
+    if any(v is None for v in vals):
+        return None
+    if len(vals) == 1:
+        t = r = b = l = vals[0]
+    elif len(vals) == 2:
+        t = b = vals[0]; r = l = vals[1]
+    elif len(vals) == 3:
+        t, r, b = vals; l = r
+    else:
+        t, r, b, l = vals[:4]
+    return {"top": t, "right": r, "bottom": b, "left": l}
+
+
+def _page_rules(css: str):
+    """List of (selector, body) for @page rules in cascade order."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    return [(norm_ws(sel).lower(), body) for sel, body in re.findall(r"@page([^{]*)\{([^}]*)\}", css, re.S)]
+
+
+def _effective_page(css: str, pseudo: str | None):
+    """Margins and declarations for @page or @page :left/:right, honouring cascade order."""
+    rules = _page_rules(css)
+    margins = None
+    decls = ""
+    for sel, body in rules:
+        named = sel.replace(" ", "")
+        if pseudo is None:
+            applies = named == ""
+        else:
+            applies = named in ("", pseudo)
+        if not applies:
+            continue
+        mg = _margin_from_body(body)
+        if mg:
+            margins = mg
+        decls += ";" + body
+    return margins, decls
+
+
+def _desc(vals):
+    return ", ".join(f"{k} {v:.1f}mm" for k, v in vals.items()) if vals else "n/a"
+
+
+def _resolve_mode(ctx: Ctx, label: str | None):
+    raw = label if label and label not in ("source",) else None
+    if raw is None:
+        raw = ctx.get("output.mode") or ctx.get("output.track")
+    if raw is None:
+        return None, None
+    key = str(raw).strip().lower()
+    return MODE_ALIASES.get(key), key
+
+
 def gate10(ctx: Ctx, rep: Report):
     mg = ctx.get("margins", {}) or {}
+    pr = ctx.get("print", {}) or {}
     tracks = []
-    declared = ctx.get("output.track")
     outs = ctx.get("output.tracks", {}) or {}
     if isinstance(outs, dict) and outs:
         for tr, path in outs.items():
@@ -1412,31 +1683,113 @@ def gate10(ctx: Ctx, rep: Report):
                     _, css = parse_html(p)
                     tracks.append((tr, css, p.name))
             else:
-                rep.add("G10", FAIL, f"Declared {tr} track output not found: {path}")
+                rep.add("G10", FAIL, f"Declared {tr} output not found: {path}")
     if not tracks and ctx.css:
-        tracks.append((declared or "source", ctx.css, ctx.html_path.name if ctx.html_path else "html"))
+        tracks.append((None, ctx.css, ctx.html_path.name if ctx.html_path else "html"))
     if not tracks:
         rep.add("G10", WARN, "No CSS available to check margins.")
         return
-    left_min = float(mg.get("print_left_mm_min", 24))
-    left_max = float(mg.get("print_left_mm_max", 28))
-    for tr, css, name in tracks:
-        vals = _css_page_margins(css, tr if tr in ("print", "electronic") else None)
-        if not vals:
-            rep.add("G10", WARN, f"Could not read @page margins for {tr} track.", name)
-            continue
-        desc = ", ".join(f"{k} {v:.1f}mm" for k, v in vals.items())
-        if tr == "print":
-            if not (left_min - 0.01 <= vals["left"] <= left_max + 0.01):
-                rep.add("G10", FAIL, f"Print track left binding margin {vals['left']:.1f} mm outside {left_min}-{left_max} mm ({desc}).", name)
-            if vals["left"] <= vals["right"]:
-                rep.add("G10", FAIL, f"Print track left margin must exceed right margin for binding ({desc}).", name)
-        elif tr == "electronic":
-            if len({round(v, 2) for v in vals.values()}) != 1:
-                rep.add("G10", FAIL, f"Electronic track margins must be symmetric with zero binding bleed ({desc}).", name)
+
+    # binding method
+    raw_binding = pr.get("binding_method")
+    binding = None
+    if raw_binding:
+        binding = BINDING_ALIASES.get(str(raw_binding).strip().lower())
+        if binding is None:
+            rep.add("G10", FAIL, f"Unknown print.binding_method '{raw_binding}' (use glue, slide-bar or punched).")
+    if binding == "loose-leaf":
+        if truthy(pr.get("allow_loose_leaf")):
+            rep.add("G10", WARN, "Loose-leaf binding declared and allowed by manifest; confirm the RFP permits loose-leaf.")
         else:
-            rep.note("G10", f"Track not declared for {name}; margins: {desc}.")
-        rep.note("G10", f"{tr}: {desc}")
+            rep.add("G10", FAIL, "Loose-leaf binding is not authorized (print.binding_method='loose-leaf' without print.allow_loose_leaf: true).")
+        binding = None
+
+    for label, css, name in tracks:
+        mode, raw = _resolve_mode(ctx, label)
+        if mode is None:
+            if raw:
+                rep.add("G10", FAIL, f"Unknown output mode '{raw}' (use office-simplex, office-duplex, print-shop or electronic).", name)
+            else:
+                rep.add("G10", WARN, f"No output.mode / output.track declared for {name}; margins not checked.", name)
+            continue
+        if raw in ("print",):
+            rep.note("G10", f"Legacy track 'print' treated as 'office-simplex'.")
+        b = binding
+        if b is None and raw_binding is None and mode in ("office-simplex", "office-duplex"):
+            b = "slide-bar"
+            rep.note("G10", "print.binding_method not declared; default 'slide-bar' (24-28 mm) assumed for office mode.")
+        if b:
+            lo, hi = BINDING_RANGES[b]
+        else:
+            lo = float(mg.get("print_left_mm_min", 24)); hi = float(mg.get("print_left_mm_max", 28))
+        rng = f"{lo:g}-{hi:g} mm" + (f" for {b} binding" if b else "")
+
+        def check_gutter(val, side_desc):
+            if val < lo - 0.01:
+                rep.add("G10", FAIL, f"{mode}: {side_desc} binding gutter {val:.1f} mm is below the minimum {rng}.", name)
+            elif val > hi + 0.01:
+                rep.add("G10", FAIL, f"{mode}: {side_desc} binding gutter {val:.1f} mm exceeds the maximum {rng}.", name)
+
+        if mode == "office-simplex":
+            vals, _ = _effective_page(css, None)
+            if not vals:
+                rep.add("G10", FAIL, "office-simplex: no @page margin rule found.", name)
+                continue
+            check_gutter(vals["left"], "left")
+            if vals["left"] <= vals["right"]:
+                rep.add("G10", FAIL, f"office-simplex: left margin must exceed right margin for binding ({_desc(vals)}).", name)
+            rep.note("G10", f"office-simplex: {_desc(vals)}; required gutter {rng}")
+        elif mode == "office-duplex":
+            sels = [sel.replace(" ", "") for sel, _ in _page_rules(css)]
+            missing = [x for x in (":right", ":left") if not any(x in s_ for s_ in sels)]
+            if missing:
+                rep.add("G10", FAIL, "office-duplex: missing mirrored page rule(s) " +
+                        ", ".join(f"'@page {x}'" for x in missing) +
+                        "; odd pages need the gutter on the left and even pages on the right.", name)
+                continue
+            right_pg, _ = _effective_page(css, ":right")
+            left_pg, _ = _effective_page(css, ":left")
+            if not right_pg or not left_pg:
+                rep.add("G10", FAIL, "office-duplex: could not read margins of @page :left / @page :right.", name)
+                continue
+            check_gutter(right_pg["left"], "odd-page left")
+            check_gutter(left_pg["right"], "even-page right")
+            if right_pg["left"] <= right_pg["right"]:
+                rep.add("G10", FAIL, f"office-duplex: odd pages (@page :right) must have the wider margin on the LEFT ({_desc(right_pg)}).", name)
+            if left_pg["right"] <= left_pg["left"]:
+                rep.add("G10", FAIL, f"office-duplex: even pages (@page :left) must have the wider margin on the RIGHT ({_desc(left_pg)}).", name)
+            if abs(right_pg["left"] - left_pg["right"]) > 0.01 or abs(right_pg["right"] - left_pg["left"]) > 0.01:
+                rep.add("G10", FAIL, f"office-duplex: @page :left and @page :right margins are not mirrored "
+                        f"(odd: {_desc(right_pg)}; even: {_desc(left_pg)}).", name)
+            rep.note("G10", f"office-duplex: odd {_desc(right_pg)} | even {_desc(left_pg)}; required gutter {rng}")
+        elif mode == "print-shop":
+            _, decls = _effective_page(css, None)
+            allcss = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+            bleed = re.search(r"bleed\s*:\s*([^;]+)", allcss)
+            marks = re.search(r"marks\s*:\s*([^;]+)", allcss)
+            if not bleed or (_len_mm(bleed.group(1)) or 0) < 2.99:
+                rep.add("G10", FAIL, f"print-shop: '@page {{ bleed: 3mm }}' missing or below 3 mm (got {bleed.group(1).strip() if bleed else 'none'}).", name)
+            if not marks or "crop" not in marks.group(1):
+                rep.add("G10", FAIL, f"print-shop: crop marks missing ('@page {{ marks: crop cross }}'; got {marks.group(1).strip() if marks else 'none'}).", name)
+            sp = re.search(r"--spine-width-mm\s*:\s*([\d.]+)", allcss)
+            if sp:
+                rep.note("G10", f"print-shop: cover spine width {sp.group(1)} mm")
+            rep.note("G10", "print-shop: bleed " + (bleed.group(1).strip() if bleed else "none") +
+                     "; marks " + (marks.group(1).strip() if marks else "none"))
+        elif mode == "electronic":
+            vals, _ = _effective_page(css, None)
+            if not vals:
+                rep.add("G10", WARN, "electronic: could not read @page margins.", name)
+                continue
+            if len({round(v, 2) for v in vals.values()}) != 1:
+                rep.add("G10", FAIL, f"electronic: margins must be symmetric with zero binding offset ({_desc(vals)}).", name)
+            rep.note("G10", f"electronic: {_desc(vals)}")
+
+        if b == "slide-bar" and mode in ("office-simplex", "office-duplex"):
+            if not re.search(r"cover-spine-band|\.cover::?before", css):
+                rep.add("G10", WARN, f"{mode}: slide-bar binding expects a cover left spine visual band (e.g. 14 mm .cover-spine-band).", name)
+            else:
+                rep.note("G10", "slide-bar cover left spine band present.")
     hint = _pdf_margin_hint(ctx)
     if hint:
         for line in hint.splitlines():
@@ -1473,11 +1826,459 @@ def gate12(ctx: Ctx, rep: Report):
 
 
 # --------------------------------------------------------------------------
+# Gate 13 - document freshness, expiration & deprecated values (v1.3)
+# --------------------------------------------------------------------------
+def _to_date(v):
+    if v is None or v == "":
+        return None
+    if isinstance(v, _dt.datetime):
+        return v.date()
+    if isinstance(v, _dt.date):
+        return v
+    s_ = str(v).strip()[:10]
+    try:
+        return _dt.date.fromisoformat(s_)
+    except ValueError:
+        return None
+
+
+def gate13(ctx: Ctx, rep: Report):
+    tender = _to_date(ctx.get("dates.tender_date") or ctx.get("tender.tender_date"))
+    if tender is None:
+        rep.add("G13", FAIL, "dates.tender_date missing or unparseable; freshness cannot be verified.")
+        return
+    allow = {}
+    for item in as_list(ctx.get("dates.historical_policy_allowlist")):
+        if isinstance(item, dict):
+            allow[norm_ws(str(item.get("document", ""))).lower()] = _to_date(item.get("effective_date"))
+
+    assets = ctx.get("assets_validity")
+    entries = []
+    if isinstance(assets, dict):
+        # mapping form: asset_id -> {...}; or a wrapper with 'assets' / 'pricing'
+        if "assets" in assets or "pricing" in assets:
+            entries += [a for a in as_list(assets.get("assets")) if isinstance(a, dict)]
+            pr = assets.get("pricing")
+            if isinstance(pr, dict):
+                entries.append({"asset_id": "pricing", "name": pr.get("name", "Price-list baseline"),
+                                "issued_date": pr.get("baseline_date"), "max_age_days": pr.get("max_age_days"),
+                                "valid_until": pr.get("valid_until")})
+        else:
+            for k, v in assets.items():
+                if isinstance(v, dict):
+                    entries.append(dict(v, asset_id=v.get("asset_id", k)))
+    else:
+        entries += [a for a in as_list(assets) if isinstance(a, dict)]
+    pricing = ctx.get("pricing")
+    if isinstance(pricing, dict) and pricing.get("baseline_date"):
+        entries.append({"asset_id": "pricing", "name": "Price-list baseline",
+                        "issued_date": pricing.get("baseline_date"), "max_age_days": pricing.get("max_age_days"),
+                        "valid_until": pricing.get("valid_until")})
+    if not entries:
+        rep.add("G13", WARN, "No assets_validity declared in manifest; certificate freshness/expiry not verified.")
+
+    warn_days = int(ctx.get("validity_warning_days", 30) or 30)
+    for a in entries:
+        aid = str(a.get("asset_id") or a.get("name") or "?")
+        nm = str(a.get("name") or aid)
+        label = f"{nm} [{aid}]"
+        issued = _to_date(a.get("issued_date", a.get("baseline_date")))
+        until = _to_date(a.get("valid_until"))
+        max_age = a.get("max_age_days")
+        if a.get("issued_date") and issued is None:
+            rep.add("G13", FAIL, f"{label}: issued_date '{a.get('issued_date')}' is not a valid date.")
+        if a.get("valid_until") and until is None:
+            rep.add("G13", FAIL, f"{label}: valid_until '{a.get('valid_until')}' is not a valid date.")
+        if until is not None:
+            delta = (until - tender).days
+            if delta < 0:
+                rep.add("G13", FAIL, f"{label}: expired before the tender date (valid_until {until} < tender date {tender}).")
+            elif delta <= warn_days:
+                rep.add("G13", WARN, f"{label}: expires {delta} day(s) after the tender date (valid_until {until}); may lapse during evaluation/award.")
+        if max_age not in (None, ""):
+            try:
+                max_age = int(max_age)
+            except (TypeError, ValueError):
+                rep.add("G13", FAIL, f"{label}: max_age_days '{max_age}' is not an integer.")
+                max_age = None
+            if max_age is not None:
+                if issued is None:
+                    rep.add("G13", FAIL, f"{label}: max_age_days declared but issued_date missing.")
+                else:
+                    age = (tender - issued).days
+                    hist = allow.get(norm_ws(nm).lower(), allow.get(norm_ws(aid).lower()))
+                    if age > max_age:
+                        if hist is not None and hist == issued:
+                            rep.note("G13", f"{label}: historical corporate policy dated {issued} is allowlisted; age {age} days not treated as stale.")
+                        else:
+                            rep.add("G13", FAIL, f"{label}: stale document, issued {issued} is {age} days before the tender date {tender} (max_age_days {max_age}).")
+                    elif age < 0:
+                        rep.add("G13", WARN, f"{label}: issued_date {issued} is after the tender date {tender}.")
+        if issued is None and until is None:
+            rep.add("G13", WARN, f"{label}: neither issued_date nor valid_until declared.")
+    rep.note("G13", f"{len(entries)} validity entrie(s) checked against tender date {tender}; {len(allow)} historical allowlist entrie(s).")
+
+    # deprecated values
+    dep = []
+    for v in as_list(ctx.get("deprecated_values")):
+        if isinstance(v, dict):
+            val = v.get("value")
+            if val:
+                dep.append((str(val), str(v.get("reason", "") or v.get("type", ""))))
+        elif v not in (None, ""):
+            dep.append((str(v), ""))
+    texts = []
+    if ctx.html_path and ctx.html_path.exists():
+        texts.append(("html", ctx.html_text))
+    if ctx.pdf_full:
+        texts.append(("pdf", ctx.pdf_full))
+    for extra_key in ("inputs.envelope_text",):
+        ep = ctx.resolve(ctx.get(extra_key))
+        if ep and ep.exists():
+            texts.append(("envelope", ep.read_text(encoding="utf-8", errors="replace")))
+    hits = 0
+    for val, reason in dep:
+        needle = norm_ws(val).lower()
+        digits = re.sub(r"\D", "", val)
+        for where, txt in texts:
+            hay = norm_ws(txt).lower()
+            found = needle in hay
+            if not found and len(digits) >= 7 and re.fullmatch(r"[\d\s()+\-.]+", val.strip()):
+                found = digits in re.sub(r"\D", "", txt)
+            if found:
+                hits += 1
+                rep.add("G13", FAIL, f"Deprecated value '{val}' found in {where} text" + (f" ({reason})" if reason else "") + ".", where)
+    rep.note("G13", f"{len(dep)} deprecated value(s) scanned; {hits} hit(s).")
+
+
+# --------------------------------------------------------------------------
+# Gate 14 - typography, color discipline & signature bottom-pinning (v1.3)
+# --------------------------------------------------------------------------
+GENERIC_FONTS = {"sans-serif", "serif", "monospace", "cursive", "fantasy", "system-ui", "ui-sans-serif",
+                 "ui-serif", "ui-monospace", "ui-rounded", "-apple-system", "blinkmacsystemfont", "inherit",
+                 "initial", "emoji", "math", "fangsong"}
+SERIF_FONTS = {"times", "times new roman", "georgia", "garamond", "palatino", "palatino linotype", "book antiqua",
+               "cambria", "liberation serif", "noto serif", "noto serif sc", "noto serif thai", "dejavu serif",
+               "free serif", "songti sc", "simsun", "stsong", "pt serif", "merriweather", "libre baskerville",
+               "source serif pro", "playfair display", "baskerville", "didot", "constantia"}
+COMIC_FONTS = {"comic sans ms", "comic sans", "comic neue", "papyrus", "brush script mt", "chalkduster", "cursive"}
+MONO_FONTS = {"courier", "courier new", "consolas", "menlo", "monaco", "liberation mono", "dejavu sans mono",
+              "noto sans mono", "monospace", "ui-monospace"}
+TEXT_SELECTORS_SKIP = ("code", "pre", "kbd", "samp")
+
+
+def _css_rules(css: str):
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    out = []
+    for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+        sel = norm_ws(sel)
+        if sel.startswith("@"):
+            continue
+        out.append((sel, body))
+    return out
+
+
+def _decls(body: str) -> dict:
+    d = {}
+    for part in body.split(";"):
+        if ":" in part:
+            k, _, v = part.partition(":")
+            d[k.strip().lower()] = v.strip()
+    return d
+
+
+def _split_fonts(v: str):
+    return [f.strip().strip("\"'").lower() for f in v.split(",") if f.strip()]
+
+
+def _pt(v: str):
+    m = re.match(r"^\s*([\d.]+)\s*(pt|px|mm|em|rem|%)?\s*$", v or "")
+    if not m:
+        return None
+    x = float(m.group(1))
+    u = m.group(2) or "px"
+    return {"pt": x, "px": x * 0.75, "mm": x * 72 / 25.4}.get(u)
+
+
+def _weight(v: str):
+    v = (v or "").strip().lower()
+    if v in ("bold", "bolder"):
+        return 700
+    if v in ("normal", "regular"):
+        return 400
+    if v in ("light", "lighter"):
+        return 300
+    try:
+        return int(v)
+    except ValueError:
+        return None
+
+
+def _selector_targets(sel: str):
+    return [norm_ws(x) for x in sel.split(",")]
+
+
+def _inline_styles(ctx: Ctx):
+    out = []
+    if ctx.root is None:
+        return out
+    for n in ctx.root.iter():
+        st = n.attrs.get("style")
+        if st:
+            out.append((n, _decls(st)))
+    return out
+
+
+def _classes_for_selector(sel: str):
+    return set(re.findall(r"\.([\w-]+)", sel))
+
+
+def gate14(ctx: Ctx, rep: Report):
+    if ctx.root is None:
+        rep.add("G14", WARN, "No HTML source; typography and signature pinning must be checked on the contact sheet.")
+        return
+    rules = _css_rules(ctx.css)
+    inline = _inline_styles(ctx)
+
+    # 1. Signature bottom-pinning on standalone documents
+    css_all = re.sub(r"/\*.*?\*/", "", ctx.css, flags=re.S)
+    flex_ok = {}
+    for sel, body in rules:
+        d = _decls(body)
+        for s_ in _selector_targets(sel):
+            if s_ in (".page", ".standalone-doc", "section.page", "section.standalone-doc", ".page.standalone-doc"):
+                flex_ok.setdefault(s_, {}).update(d)
+    def is_flex_col(d):
+        return d.get("display", "").endswith("flex") and d.get("flex-direction", "row").startswith("column")
+    container_flex = any(is_flex_col(d) for d in flex_ok.values())
+    sig_auto = False
+    for sel, body in rules:
+        d = _decls(body)
+        if "signature-block" in sel and (d.get("margin-top") == "auto" or d.get("margin", "").split()[:1] == ["auto"]):
+            sig_auto = True
+    standalone = [n for n in ctx.root.iter() if "standalone-doc" in n.classes]
+    for n in standalone:
+        name = n.attrs.get("data-doc") or n.attrs.get("id") or "standalone"
+        st = _decls(n.attrs.get("style", ""))
+        node_flex = is_flex_col(st) if st.get("display") else container_flex
+        if not node_flex:
+            rep.add("G14", FAIL, f"Standalone document '{name}' is not a flex column container (display: flex; flex-direction: column), so the signature cannot be pinned to the bottom.")
+        sigs = [c for c in n.iter() if "signature-block" in c.classes]
+        for s_ in sigs:
+            sst = _decls(s_.attrs.get("style", ""))
+            if not (sig_auto or sst.get("margin-top") == "auto"):
+                rep.add("G14", FAIL, f"Signature block on '{name}' lacks 'margin-top: auto' bottom pinning.")
+            if s_.attrs.get("data-pinned") != "bottom":
+                rep.add("G14", FAIL, f"Signature block on '{name}' is not marked data-pinned='bottom'.")
+            # trailing content after the signature block, anywhere up to the standalone container
+            trailing = []
+            node = s_
+            while node is not None and node is not n.parent:
+                parent = node.parent
+                seen = False
+                for c in parent.children:
+                    if c is node:
+                        seen = True
+                        continue
+                    if not seen:
+                        continue
+                    if isinstance(c, str):
+                        if c.strip():
+                            trailing.append(f"text '{norm_ws(c)[:40]}'")
+                    elif "page-footer" not in c.classes and c.tag not in ("style", "script"):
+                        trailing.append(f"<{c.tag}" + (f" class='{' '.join(sorted(c.classes))}'" if c.classes else "") + ">")
+                if parent is n:
+                    break
+                node = parent
+            if trailing:
+                rep.add("G14", FAIL, f"Content follows the signature block on '{name}': {', '.join(trailing)}; the signature must be the last content at the bottom of the page.")
+            hint = norm_ws(s_.text()).lower()
+            for h in ("(sign here)", "sign here", "signature here", "(signature)", "wet-ink signature", "wet ink signature",
+                          "signature slot", "sign & seal here", "亲笔签名", "在此签名", "签字处", "签名处", "盖章处"):
+                if h in hint:
+                    rep.add("G14", FAIL, f"Placeholder hint '{h}' inside the signature slot on '{name}'; wet-ink slots must be clean.")
+                    break
+    rep.note("G14", f"{len(standalone)} standalone document(s) checked for bottom-pinned signatures.")
+
+    # 2. Font stacks: one sans-serif stack per script, no random mixing
+    stacks = []
+    for sel, body in rules:
+        d = _decls(body)
+        if "font-family" in d and not any(t in sel.lower() for t in TEXT_SELECTORS_SKIP):
+            stacks.append((sel, d["font-family"]))
+        if "font" in d and not any(t in sel.lower() for t in TEXT_SELECTORS_SKIP):
+            m = re.search(r"\d[\d.]*\w*(?:/[\d.]+\w*)?\s+(.+)$", d["font"])
+            if m:
+                stacks.append((sel, m.group(1)))
+    for n, d in inline:
+        if "font-family" in d and n.tag not in TEXT_SELECTORS_SKIP:
+            stacks.append((f"<{n.tag} style>", d["font-family"]))
+    for n in ctx.root.iter():
+        if n.tag == "font" and n.attrs.get("face"):
+            stacks.append(("<font face>", n.attrs["face"]))
+    primaries = {}
+    for sel, fam in stacks:
+        fl = _split_fonts(fam)
+        if not fl:
+            continue
+        bad = [f for f in fl if f in SERIF_FONTS or f in COMIC_FONTS or f == "serif" or f == "cursive" or f == "fantasy"]
+        # 'serif' generic fallback is acceptable only if a sans family precedes it? No: forbid serif families outright.
+        if bad:
+            rep.add("G14", FAIL, f"Non-sans-serif font {bad} in '{sel}' (font-family: {fam}); use one clean sans-serif stack.")
+        primary = next((f for f in fl if f not in GENERIC_FONTS), fl[0])
+        if primary in MONO_FONTS:
+            continue
+        primaries.setdefault(primary, set()).add(sel)
+    if len(primaries) > 1:
+        rep.add("G14", FAIL, "Mixed font families across the bid: " +
+                "; ".join(f"'{k}' ({', '.join(sorted(v))})" for k, v in primaries.items()) +
+                ". Lock one sans-serif stack per script.")
+    if not stacks:
+        rep.note("G14", "No explicit font-family declared; renderer default applies.")
+    else:
+        rep.note("G14", f"Primary font families: {', '.join(sorted(primaries)) or '-'}.")
+
+    # 3. Body weight, size, line-height
+    body_sels = {"body", "p", "li", "td", "th", "p, li, td, th", "html"}
+    sizes, lhs = {}, {}
+    for sel, body in rules:
+        d = _decls(body)
+        targets = _selector_targets(sel)
+        is_body_text = any(t in body_sels or t in ("p, li", "td, th", "li, td, th") for t in targets)
+        is_heading = any(re.fullmatch(r"h[1-6](\s*,\s*h[1-6])*", t) for t in targets)
+        if "font-weight" in d:
+            w = _weight(d["font-weight"])
+            if w is not None and w >= 700:
+                if is_body_text or sel.strip() in ("*", "body *"):
+                    rep.add("G14", FAIL, f"Heavy bold body text: '{sel}' sets font-weight {d['font-weight']}; body text should be light/regular (300-400).")
+                elif not is_heading and any(t in ("div", "section", "table", "main", ".content", ".page") for t in targets):
+                    rep.add("G14", FAIL, f"Large block '{sel}' set to font-weight {d['font-weight']}; avoid all-bold walls of text.")
+            elif w is not None and w < 300 and is_body_text:
+                rep.add("G14", WARN, f"'{sel}' font-weight {w} is thinner than light (300).")
+        if is_body_text:
+            if "font-size" in d:
+                v = _pt(d["font-size"])
+                if v is not None:
+                    sizes[sel] = v
+            if "line-height" in d:
+                try:
+                    lhs[sel] = float(d["line-height"])
+                except ValueError:
+                    pass
+    for n, d in inline:
+        if n.tag in ("p", "li", "td", "th", "body", "div", "section") and "font-weight" in d:
+            w = _weight(d["font-weight"])
+            if w is not None and w >= 700 and len(norm_ws(n.text())) > 80:
+                rep.add("G14", FAIL, f"Inline heavy bold (font-weight {d['font-weight']}) on a large <{n.tag}> text block.")
+    for sel, v in sizes.items():
+        if not (9.5 - 0.01 <= v <= 10.5 + 0.01):
+            rep.add("G14", FAIL, f"Body text size {v:.2f}pt in '{sel}' outside 9.5-10.5pt.")
+    for sel, v in lhs.items():
+        if not (1.45 - 0.001 <= v <= 1.6 + 0.001):
+            rep.add("G14", FAIL, f"Body line-height {v:g} in '{sel}' outside 1.45-1.6.")
+    bold_tags = [n.tag for n in ctx.root.iter() if n.tag in ("b", "strong")]
+    if len(bold_tags) > 12:
+        rep.add("G14", WARN, f"{len(bold_tags)} <b>/<strong> elements; check for all-bold walls of text.")
+    rep.note("G14", "Body sizes (pt): " + (", ".join(f"{k}={v:.2f}" for k, v in sizes.items()) or "default") +
+             "; line-heights: " + (", ".join(f"{k}={v:g}" for k, v in lhs.items()) or "default"))
+
+    # 4. Signature / seal must not be auto-grayscaled
+    def is_sig_sel(sel):
+        s_ = sel.lower()
+        return any(k in s_ for k in ("signature", "seal", "stamp", "chop"))
+    for sel, body in rules:
+        d = _decls(body)
+        f = (d.get("filter", "") + " " + d.get("-webkit-filter", "")).lower()
+        if "grayscale" in f and not re.search(r"grayscale\(\s*0(%|\.0+)?\s*\)", f):
+            if is_sig_sel(sel) or sel.strip() in ("img", "body", "*", "html", "body img", ".page img"):
+                rep.add("G14", FAIL, f"Signature/seal assets auto-grayscaled: '{sel}' sets filter: {d.get('filter') or d.get('-webkit-filter')}.")
+    for n, d in inline:
+        f = (d.get("filter", "") + " " + d.get("-webkit-filter", "")).lower()
+        if "grayscale" in f:
+            cls = " ".join(n.classes).lower() + " " + (n.attrs.get("alt", "") + " " + n.attrs.get("src", "")).lower()
+            anc = " ".join(" ".join(a.classes) for a in n.ancestors()).lower()
+            if any(k in cls + " " + anc for k in ("signature", "seal", "stamp")):
+                rep.add("G14", FAIL, f"Signature/seal asset <{n.tag}> auto-grayscaled by inline filter.")
+    for n in ctx.root.iter():
+        if n.tag in ("img", "svg", "image") and str(n.attrs.get("data-grayscale", "")).lower() in ("true", "1", "yes"):
+            anc = " ".join(" ".join(a.classes) for a in n.ancestors()).lower()
+            if "signature" in anc or "seal" in " ".join(n.classes).lower():
+                rep.add("G14", FAIL, "Signature/seal asset marked data-grayscale.")
+
+    # 5. Volume brand colors
+    vc = ctx.get("visual.volume_colors")
+    if isinstance(vc, dict) and vc:
+        low_html = (ctx.html_path.read_text(encoding="utf-8", errors="replace").lower() if ctx.html_path else "")
+        colors = {}
+        for vol, col in vc.items():
+            c = str(col).strip().lower()
+            colors.setdefault(c, []).append(str(vol))
+            if c and c not in low_html:
+                rep.add("G14", WARN, f"Volume color {col} for '{vol}' not found in the bid HTML/CSS.")
+        for c, vols in colors.items():
+            if len(vols) > 1:
+                rep.add("G14", FAIL, f"Volumes {vols} share the same brand color {c}; each volume needs a distinct primary color.")
+        used = set()
+        for n in ctx.root.iter():
+            if n.attrs.get("data-volume"):
+                used.add(n.attrs["data-volume"].strip().lower())
+        undeclared = sorted(v for v in used if v not in {str(k).lower() for k in vc})
+        if undeclared:
+            rep.add("G14", WARN, f"Volumes used in HTML without a visual.volume_colors entry: {undeclared}")
+        rep.note("G14", f"{len(vc)} volume color(s) declared: " + ", ".join(f"{k}={v}" for k, v in vc.items()))
+    else:
+        rep.note("G14", "No visual.volume_colors declared; volume color discipline not checked.")
+
+    # 6. Four-place volume color sync: Cover, Running Header, Outer Envelope, Sealing Strip
+    sync = ctx.get("visual.volume_color_surfaces")
+    if isinstance(sync, dict) and sync:
+        groups = {}
+        for surf, col in sync.items():
+            if isinstance(col, dict):
+                for k, v in col.items():
+                    groups.setdefault(str(surf).lower(), {})[norm_ws(str(k)).lower().replace("-", "_")] = str(v).strip().lower()
+            else:
+                groups.setdefault("_bid", {})[norm_ws(str(surf)).lower().replace("-", "_")] = str(col).strip().lower()
+        alias = {"header": "running_header", "envelope": "outer_envelope", "strip": "sealing_strip", "seal_strip": "sealing_strip"}
+        required = ("cover", "running_header", "outer_envelope", "sealing_strip")
+        vc_low = {str(k).lower(): str(v).strip().lower() for k, v in (vc.items() if isinstance(vc, dict) else [])}
+        for vol, surf in groups.items():
+            surf = {alias.get(k, k): v for k, v in surf.items()}
+            missing = [x for x in required if x not in surf]
+            if missing:
+                rep.add("G14", FAIL, f"Volume color sync for '{vol}' missing surface(s): {', '.join(missing)} (need cover, running_header, outer_envelope, sealing_strip).")
+            vals = {surf[x] for x in required if x in surf}
+            if len(vals) > 1:
+                rep.add("G14", FAIL, f"Volume color not synced across the four surfaces for '{vol}': " +
+                        ", ".join(f"{x}={surf[x]}" for x in required if x in surf))
+            expected = vc_low.get(vol)
+            if expected and vals and vals != {expected}:
+                rep.add("G14", FAIL, f"Volume '{vol}' surfaces use {sorted(vals)} but visual.volume_colors declares {expected}.")
+            if not missing and len(vals) == 1:
+                rep.note("G14", f"Volume color synced across cover, running header, outer envelope and sealing strip for '{vol}': {vals.pop()}.")
+    elif isinstance(vc, dict) and vc:
+        rep.add("G14", WARN, "visual.volume_color_surfaces not declared; four-place volume color sync (cover, running header, outer envelope, sealing strip) not verified.")
+
+    # 7. Real-photo rule
+    photos = [n for n in ctx.root.iter() if n.attrs.get("data-photo") is not None or "photo" in n.classes]
+    for n in photos:
+        kind = (n.attrs.get("data-photo") or "").strip().lower()
+        nm = n.attrs.get("data-photo-name") or n.attrs.get("alt") or n.attrs.get("id") or "photo"
+        if kind in ("stock", "generic", "generic-stock", "ai-generated", "illustration"):
+            rep.add("G14", FAIL, f"Photo '{nm}' is marked '{kind}'; only real operational photos are allowed (anonymize client nameplates).")
+        elif kind not in ("real", "operational", "real-operational"):
+            rep.add("G14", WARN, f"Photo '{nm}' has no data-photo='real' declaration; confirm it is a real operational photo.")
+        if str(n.attrs.get("data-nameplate-anonymized", "true")).lower() in ("false", "no", "0"):
+            rep.add("G14", FAIL, f"Photo '{nm}' shows a client nameplate that is not anonymized.")
+    if photos:
+        rep.note("G14", f"{len(photos)} photo(s) checked against the real-photo rule.")
+
+# --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Zero-defect preflight QA for B2B tender packages (12 gates + pipeline gates).",
+        description="Zero-defect preflight QA for B2B tender packages (14 gates + pipeline gates).",
         epilog="Exit codes: 0 pass, 1 hard failure, 2 usage/manifest error.")
     ap.add_argument("--manifest", "-m", required=True, help="Bid manifest (.yaml/.yml/.json)")
     ap.add_argument("--report-dir", "-o", default=None, help="Directory for preflight_report.json/.md (default: alongside manifest)")
@@ -1506,7 +2307,7 @@ def main(argv=None):
     if ctx.pdf_path and ctx.pdf_path.exists() and not shutil.which("pdftotext"):
         rep.add("G2", WARN, "PDF supplied but pdftotext is not installed; PDF text checks limited.")
 
-    for fn in (gate_m0, gate_signoffs, gate_finance, gate1, gate2, gate3, gate4, gate5, gate6, gate7, gate8, gate9, gate10, gate11, gate12):
+    for fn in (gate_m0, gate_signoffs, gate_finance, gate1, gate2, gate3, gate4, gate5, gate6, gate7, gate8, gate9, gate10, gate11, gate12, gate13, gate14):
         try:
             fn(ctx, rep)
         except Exception as e:  # keep other gates running

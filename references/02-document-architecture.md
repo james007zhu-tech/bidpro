@@ -47,7 +47,54 @@ Checks: each standalone document starts on its own page; content fits one page; 
 
 Scan guidance: 300 dpi, deskew, remove dark borders, keep stamps legible; check on the physical print, not only on screen.
 
-## 3. Dual-track Print vs Electronic specification
+### Portrait vs landscape orientation
+
+Match the original document's physical orientation:
+
+- **Landscape originals** (wide certificates, landscape tax forms, wide purchase orders, multi-column drawings or tables) go on a **dedicated landscape page** or are rotated cleanly by 90° to full-page width, so numbers, models and stamps stay readable. Never shrink a landscape document into a small strip on a portrait page.
+- **Portrait originals** stay portrait and full-page.
+- Small physical IDs/booklets are exempt: they are placed 1:1 and centered on a portrait page by design.
+
+```html
+<section class="page landscape-page" data-orientation="landscape">
+  <figure class="attachment-full" data-attachment-kind="a4-document" data-render="full-page">…</figure>
+</section>
+```
+
+```css
+@page landscape { size: A4 landscape; }
+.landscape-page { page: landscape; }
+```
+
+Gate 8 reads the real asset dimensions (image pixels, SVG `viewBox`, or `data-width`/`data-height`/`width`/`height`) and hard-fails when `width / height > 1.15` inside a portrait page without `class="landscape-page"`, `data-orientation="landscape"` or `data-rotated="90"`.
+
+## 3. Four output modes, binding gutters & stamp rules
+
+Since v1.3 the bid is produced in one of **four output modes** (`output.mode` in the manifest):
+
+| Mode | Use case | Page geometry |
+|---|---|---|
+| `office-simplex` | self-printing, single-sided, office A4 printer | every page binds on the **left**: `@page { margin: 18mm 16mm 18mm <gutter>mm; }` |
+| `office-duplex` | self-printing, double-sided, office A4 printer | mirrored gutter: odd pages (front) `@page :right { margin: 18mm 16mm 18mm <gutter>mm; }`, even pages (back) `@page :left { margin: 18mm <gutter>mm 18mm 16mm; }` |
+| `print-shop` | commercial print shop / digital press | `@page { marks: crop cross; bleed: 3mm; }`; 300 DPI raster assets; CMYK-safe colors; cover spine width = (pages / 2 if duplex, else pages) × paper thickness |
+| `electronic` | screen reading, USB or portal submission | symmetric `@page { margin: 18mm 18mm 18mm 18mm; }`; optional right-edge paging seal |
+
+Office printers cannot print borderless: verify the non-printable boundary with a physical test print at T-12h.
+
+### Binding method → gutter (`print.binding_method`)
+
+| Binding | Gutter | Notes |
+|---|---|---|
+| `glue` (perfect / thermal glue) | 22–25 mm | recommended for formal bound tenders |
+| `slide-bar` (clamp binder, default for office modes) | 24–28 mm | plus a 14 mm solid band on the cover's left spine matching the clamp width |
+| `punched` (comb / wire-O / ring) | 26–30 mm | punch holes must never pierce text or table borders |
+
+Loose-leaf is forbidden unless the RFP explicitly allows it (`print.allow_loose_leaf: true`).
+
+### Stamp rules by version
+
+| Aspect | Print Original | Print Copy | Electronic |
+|---|---|---|
 
 | Aspect | Print Original | Print Copy | Electronic |
 |---|---|---|---|
@@ -67,14 +114,15 @@ dates:
       effective_date: "2026-01-01"
 ```
 
-Generate tracks with:
+Generate outputs with:
 
 ```bash
-python3 scripts/build_dual_track.py bid.html --mode both --out-dir /tmp/tracks \
-  --binding-margin-mm 26 --paging-seal "ACME INDUSTRIAL SERVICES"
+python3 scripts/build_tracks.py bid.html --mode all --binding slide-bar --out-dir /tmp/tracks \
+  --paging-seal "ACME INDUSTRIAL SERVICES"
+python3 scripts/build_tracks.py bid.html --mode print-shop --page-count 120 --paper-thickness-mm 0.1 --duplex
 ```
 
-The script injects a track stylesheet, marks `<html data-track="print|electronic">`, blanks wet-ink slots on the print track (except historical policy pages), and adds an optional paging-seal overlay hook on the electronic track.
+The script injects a mode stylesheet, marks `<html data-mode="..." data-binding="...">`, blanks wet-ink slots on printed Originals (except historical policy pages), adds the slide-bar cover spine band, and adds an optional paging-seal overlay hook on the electronic output. `scripts/build_dual_track.py` remains as a backward-compatible wrapper (`--mode print` → `office-simplex`, `--mode both` → `office-simplex` + `electronic`, legacy file names).
 
 ### Cover edge discipline
 - Confirm the physical printer's capability (borderless vs standard office A4 with non-printable edges) **before** final lock.
@@ -125,3 +173,37 @@ Cost sheets, margin calculations, clarification strategy, negotiation elasticity
 - Number headings sequentially (1, 2, 3 …; 2.1, 2.2 …). No duplicates, no skips.
 - Build the TOC from the compiled output's actual pages; re-check after every layout change.
 - Page numbers in headers/footers must agree with the TOC.
+
+## 8. Typography, color & signature discipline (v1.3)
+
+- **One sans-serif stack per script** across the whole bid (for example `"Liberation Sans", Arial, sans-serif`). No mixing of serif, comic or unrelated families.
+- **Light/regular body weight** (300–400); headings 500–600 for a restrained hierarchy. No all-bold walls of text.
+- **Consistent body size** 9.5–10.5 pt and line-height 1.45–1.6. Keep section numbers and short labels on one line (`white-space: nowrap`).
+- **Volume colors**: give each volume its own primary color (for example Technical = navy, Commercial = blue) and sync it across **four surfaces**: Cover, Running Header, Outer Envelope, Sealing Strip. Declare `visual.volume_colors` and `visual.volume_color_surfaces` in the manifest.
+- **Signature/seal ink**: keep the legally expected ink color (for example blue wet ink); never apply `filter: grayscale` to signature or seal assets.
+- **Bottom-pinned signatures**: `.standalone-doc { display: flex; flex-direction: column; }` and `.signature-block { margin-top: auto; break-inside: avoid; }`; nothing (text or spacer) follows the signature block except the page footer.
+- **Clean wet-ink slots**: no placeholder hints such as "(Sign here)", "Wet-ink signature", "亲笔签名" or "签字处" inside `.signature-block`.
+- **Real photos only**: use real operational photos, anonymize client nameplates, and never use generic stock photos. Mark photos with `data-photo="real"`.
+
+## 9. Document freshness & validity (v1.3)
+
+Expired certificates, stale registration extracts, outdated contact details or old price lists cause disqualification. Declare them in the manifest:
+
+```yaml
+assets_validity:
+  - asset_id: "business-registration"
+    name: "Business Registration Extract"
+    issued_date: "2026-10-15"
+    max_age_days: 180
+  - asset_id: "representative-id"
+    name: "Authorized Representative Identification"
+    valid_until: "2031-05-09"
+pricing:
+  baseline_date: "2026-12-17"
+  max_age_days: 90
+deprecated_values:
+  - "old-portal.example.invalid"
+  - "Previous Client Ltd"
+```
+
+Gate 13 compares everything with `dates.tender_date`: expired `valid_until` → hard fail; expiring within 30 days → warning; older than `max_age_days` → hard fail (except historical corporate policies listed in `dates.historical_policy_allowlist`); any `deprecated_values` hit in the HTML/PDF → hard fail.
