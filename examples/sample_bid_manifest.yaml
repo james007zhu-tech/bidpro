@@ -1,0 +1,141 @@
+# Sample bid manifest — fully anonymized (fictional companies).
+# Paths are relative to this file. Run:
+#   python3 ../scripts/preflight_check.py --manifest sample_bid_manifest.yaml --report-dir /tmp/preflight
+
+tender:
+  tender_id: "NSM-2026-014"
+  client_name: "Northstar Manufacturing"
+  bidder_name: "Acme Industrial Services"
+  tender_date: "2026-12-18"
+  submission_deadline: "2026-12-22T15:00:00+07:00"
+
+# Step 0 / Module 0: Day-0 kickoff alignment gate (before any drafting)
+alignment:
+  kickoff_brief_completed: true
+  kickoff_brief_within_hours: 2
+  owner_alignment_signed: true
+  owner_alignment_minutes: 15
+  first_time_tender_type: false
+  first_time_buffer_doubled: false
+  blind_spot_flags:
+    - flag: "Cover printed on standard office printer (no borderless mode)"
+      resolved: true
+
+inputs:
+  html: "sample_bid.html"
+  pdf: null
+  usb_dir: "sample_usb"
+  envelope_text: "sample_envelope.txt"
+  working_dir: null
+  assets_dir: null
+
+output:
+  track: "print"          # track of inputs.html when output.tracks is empty
+  tracks: {}              # e.g. {print: out/bid_print.html, electronic: out/bid_electronic.html}
+
+# Gate 1: shared forbidden-term config (also consumed by text templates and chart scripts)
+forbidden:
+  shared_terms_file: "shared_forbidden_terms.txt"
+  require_shared_terms_file: true
+  terms:
+    - "internal draft"
+    - "do not send"
+  nicknames:
+    - "sample-internal-nickname"
+  deprecated_urls:
+    - "old-portal.example.invalid"
+  phones:
+    - "000-000-0000"
+
+dates:
+  tender_date: "2026-12-18"
+  historical_policy_allowlist:
+    - document: "Quality Policy"
+      effective_date: "2026-01-01"
+
+# Gate 4: variable-injected templates
+variables:
+  required:
+    - tender_date
+    - client_name
+    - tender_id
+  stale_values:
+    - "Previous Client Ltd"
+    - "OLD-2025-007"
+
+# Gate 5: pluggable tax pack + tender-specific rules
+tax:
+  pack: "generic"
+  rules:
+    - id: tender-currency-stated
+      type: require
+      pattern: "(?i)price"
+      severity: warn
+      message: "Commercial section should state prices clearly."
+
+# Gate 6: three-way consistency and internal file ban
+consistency:
+  declaration_marker: "USB CONTENTS"
+  usb_expected_entries:
+    - "01_Technical_Bid"
+    - "02_Commercial_Bid"
+  internal_prefixes:
+    - "internal_"
+    - "internal-"
+
+standalone_documents:
+  required:
+    - "Bid Letter"
+    - "Power of Attorney"
+    - "Service Level Commitment"
+    - "Quality Policy"
+
+stamp_plan:
+  print_original_tender_pages: "wet-ink-blank"
+  print_copy_tender_pages: "signed-sealed"
+  electronic_tender_pages: "signed-sealed"
+  historical_policy_pages: "identical-all-versions"
+
+attachments:
+  id_scale_tolerance: 0.05
+
+margins:
+  print_left_mm_min: 24
+  print_left_mm_max: 28
+
+print:
+  printer: "Office A4 laser (no borderless)"
+  cover_edge_confirmed: true
+
+finance_lock:
+  locked_at: "2026-12-20T17:00:00+07:00"
+  margin_floor_locked: true
+  payment_tax_terms_locked: true
+  compliance_templates_locked: true
+
+cost_anchoring:
+  source: "Inventory system cost export 2026-12-19 + OEM price list v2026.4"
+  all_lines_anchored: true
+
+value_adds:
+  volunteered_free_promises: []
+  reserved_for_clarification:
+    - "Quarterly equipment health review"
+
+signoffs:
+  finance_tax: true
+  technical_cost: true
+  visual_print: true
+  scope_usb_sync: true
+  final_qa: true
+
+attestations:
+  visual_contact_sheet:
+    checked: true
+    reviewer: "QA Reviewer"
+    modified_pages: [1, 3, 9]
+    pages_checked: [1, 2, 3, 9]
+  physical_page1_test_print:
+    signed_off: true
+    printer: "Office A4 laser (no borderless)"
+    date: "2026-12-21"

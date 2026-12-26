@@ -1,0 +1,7 @@
+TENDER NSM-2026-014
+Northstar Manufacturing — Procurement Committee
+Bidder: Acme Industrial Services
+
+USB CONTENTS
+01_Technical_Bid
+02_Commercial_Bid

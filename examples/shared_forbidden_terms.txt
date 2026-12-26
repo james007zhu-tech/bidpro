@@ -1,0 +1,6 @@
+# Shared forbidden-term list (sample).
+# One term per line. Consumed by preflight_check.py, text templates and chart-generation scripts.
+# Prefix with re: for a regular expression.
+internal only
+confidential draft
+sample-internal-codename
